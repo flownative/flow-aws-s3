@@ -21,6 +21,7 @@ use Neos\Flow\ResourceManagement\Storage\StorageObject;
 use Neos\Flow\ResourceManagement\Storage\WritableStorageInterface;
 use Neos\Flow\Utility\Algorithms;
 use Neos\Flow\Utility\Environment;
+use Neos\Utility\MediaTypes;
 use Neos\Utility\Exception\FilesException;
 use Psr\Log\LoggerInterface;
 
@@ -49,6 +50,23 @@ class S3Storage implements WritableStorageInterface
      * @var string
      */
     protected $keyPrefix;
+
+    /**
+     * Value of the Cache-Control header of new objects, not set if empty
+     *
+     * Should match the option of the same name of the S3Target, if storage and target use the same bucket.
+     *
+     * @var string|null
+     */
+    protected $cacheControl;
+
+    /**
+     * The default Cache-Control header, used if the storage options set none
+     *
+     * @Flow\InjectConfiguration(package="Flownative.Aws.S3", path="profiles.default.cacheControl")
+     * @var string|null
+     */
+    protected $defaultCacheControl;
 
     /**
      * @Flow\Inject
@@ -104,6 +122,9 @@ class S3Storage implements WritableStorageInterface
                 case 'keyPrefix':
                     $this->keyPrefix = $value;
                 break;
+                case 'cacheControl':
+                    $this->cacheControl = (string)$value;
+                break;
                 default:
                     if ($value !== null) {
                         throw new Exception(sprintf('An unknown option "%s" was specified in the configuration of the "%s" resource S3Storage. Please check your settings.', $key, $name), 1428928229);
@@ -156,6 +177,16 @@ class S3Storage implements WritableStorageInterface
     }
 
     /**
+     * Returns the value of the Cache-Control header for objects, an empty string if none is set
+     *
+     * @return string
+     */
+    public function getCacheControl(): string
+    {
+        return (string)($this->cacheControl ?? $this->defaultCacheControl);
+    }
+
+    /**
      * Imports a resource (file) from the given URI or PHP resource stream into this storage.
      *
      * On a successful import this method returns a Resource object representing the newly
@@ -189,7 +220,8 @@ class S3Storage implements WritableStorageInterface
             }
         }
 
-        return $this->importTemporaryFile($temporaryTargetPathAndFilename, $collectionName);
+        $filename = is_string($source) ? pathinfo(parse_url($source, PHP_URL_PATH) ?: $source, PATHINFO_BASENAME) : '';
+        return $this->importTemporaryFile($temporaryTargetPathAndFilename, $collectionName, $filename);
     }
 
     /**
@@ -218,13 +250,12 @@ class S3Storage implements WritableStorageInterface
         $resource->setCollectionName($collectionName);
         $resource->setSha1($sha1Hash);
 
-        $this->s3Client->putObject([
+        $this->s3Client->putObject(array_merge([
             'Bucket' => $this->bucketName,
             'Body' => $content,
             'ContentLength' => $resource->getFileSize(),
-            'ContentType' => $resource->getMediaType(),
             'Key' => $this->keyPrefix . $sha1Hash
-        ]);
+        ], $this->getObjectWriteOptions(MediaTypes::getMediaTypeFromFileContent($content) ?? $resource->getMediaType())));
 
         return $resource;
     }
@@ -268,13 +299,12 @@ class S3Storage implements WritableStorageInterface
         $resource->setFileSize(filesize($newSourcePathAndFilename));
         $resource->setSha1($sha1Hash);
 
-        $this->s3Client->putObject([
+        $this->s3Client->putObject(array_merge([
             'Bucket' => $this->bucketName,
             'Body' => fopen($newSourcePathAndFilename, 'rb'),
             'ContentLength' => $resource->getFileSize(),
-            'ContentType' => $resource->getMediaType(),
             'Key' => $this->keyPrefix . $sha1Hash
-        ]);
+        ], $this->getObjectWriteOptions($resource->getMediaType())));
 
         return $resource;
     }
@@ -389,9 +419,10 @@ class S3Storage implements WritableStorageInterface
      *
      * @param string $temporaryPathAndFilename Path and filename leading to the temporary file
      * @param string $collectionName Name of the collection to import into
+     * @param string $filename Filename of the source, if known, to determine the media type of the object
      * @return PersistentResource The imported resource
      */
-    protected function importTemporaryFile(string $temporaryPathAndFilename, string $collectionName): PersistentResource
+    protected function importTemporaryFile(string $temporaryPathAndFilename, string $collectionName, string $filename = ''): PersistentResource
     {
 
         if (!is_file($temporaryPathAndFilename) || !is_readable($temporaryPathAndFilename)) {
@@ -420,13 +451,12 @@ class S3Storage implements WritableStorageInterface
         }
 
         if (!$objectAlreadyExists) {
-            $this->s3Client->putObject([
+            $this->s3Client->putObject(array_merge([
                 'Bucket' => $this->bucketName,
                 'Body' => fopen($temporaryPathAndFilename, 'rb'),
                 'ContentLength' => $resource->getFileSize(),
-                'ContentType' => $resource->getMediaType(),
                 'Key' => $objectName
-            ]);
+            ], $this->getObjectWriteOptions($this->determineMediaTypeOfFile($temporaryPathAndFilename, $filename))));
             $this->systemLogger->info(sprintf('Successfully imported resource as object "%s" into bucket "%s" with SHA1 hash "%s"', $objectName, $this->bucketName, $resource->getSha1() ?: 'unknown'), LogEnvironment::fromMethodName(__METHOD__));
         } else {
             $this->systemLogger->info(sprintf('Did not import resource as object "%s" into bucket "%s" because that object already existed.', $objectName, $this->bucketName), LogEnvironment::fromMethodName(__METHOD__));
@@ -435,5 +465,41 @@ class S3Storage implements WritableStorageInterface
         unlink($temporaryPathAndFilename);
 
         return $resource;
+    }
+
+    /**
+     * Returns the metadata to send along with a new object
+     *
+     * @param string $mediaType Media type of the object
+     * @return array{ContentType: string, CacheControl?: string}
+     */
+    protected function getObjectWriteOptions(string $mediaType): array
+    {
+        $options = ['ContentType' => $mediaType];
+        if ($this->getCacheControl() !== '') {
+            $options['CacheControl'] = $this->getCacheControl();
+        }
+        return $options;
+    }
+
+    /**
+     * Determines the media type of a file which is about to be imported
+     *
+     * The resource manager sets the filename of a resource only after the storage has imported it. The media type is
+     * therefore derived from the filename of the source, if there is one, and from the content otherwise. If it does
+     * not match the media type the resource ends up with, the S3Target corrects it when publishing the resource.
+     *
+     * @param string $pathAndFilename Path and filename of the file to import
+     * @param string $filename Filename of the source, empty if unknown
+     * @return string
+     */
+    protected function determineMediaTypeOfFile(string $pathAndFilename, string $filename): string
+    {
+        if ($filename !== '') {
+            return MediaTypes::getMediaTypeFromFilename($filename);
+        }
+        // The leading bytes are enough to recognize the type, and the file may be large
+        $leadingContent = file_get_contents($pathAndFilename, false, null, 0, 8192);
+        return ($leadingContent === false ? null : MediaTypes::getMediaTypeFromFileContent($leadingContent)) ?? 'application/octet-stream';
     }
 }

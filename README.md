@@ -362,6 +362,35 @@ Neos:
             acl: ''
 ```
 
+## Cache-Control header
+
+The setting "Flownative.Aws.S3.profiles.default.cacheControl" sets the `Cache-Control` header of new and
+published objects. Without it, objects get no such header. The storage and target option `cacheControl` overrides
+the setting. If you use the option, set it on the target, and on the storage as well if both use the same bucket,
+because then the storage writes the objects:
+
+```yaml
+Neos:
+  Flow:
+    resource:
+      storages:
+        s3PersistentResourcesStorage:
+          storage: 'Flownative\Aws\S3\S3Storage'
+          storageOptions:
+            bucket: 'storage.example.com'
+            cacheControl: 'public, max-age=1209600'
+      targets:
+        s3PersistentResourcesTarget:
+          target: 'Flownative\Aws\S3\S3Target'
+          targetOptions:
+            bucket: 'storage.example.com'
+            cacheControl: 'public, max-age=1209600'
+```
+
+When storage and target use the same bucket, the target only copies an object onto itself if its `Content-Type`
+or `Cache-Control` differs from what publishing would set, or if an ACL is configured. In a bucket with versioning
+enabled, each such copy creates a new version of the object.
+
 ## Full Example Configuration for S3
 
 ```yaml
