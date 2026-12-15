@@ -10,6 +10,10 @@ Flownative:
           # To access these objects use SignedCookie or SignedURL method in combination with AWS CloudFront
           acl: 'public-read'
 
+          # Cache-Control header of new and published objects, e.g. 'public, max-age=1209600'. Empty: no header.
+          # The storage and target option "cacheControl" overrides it.
+          cacheControl: ''
+
           # If true (default), resources which are not anymore part of the storage will be removed
           # from the target as well. If set to false, your target will only ever grow, never shrink.
           unpublishResources: true

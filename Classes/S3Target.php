@@ -82,6 +82,21 @@ class S3Target implements TargetInterface
     protected $baseUri = '';
 
     /**
+     * Value of the Cache-Control header of published objects, not set if empty
+     *
+     * @var string|null
+     */
+    protected $cacheControl;
+
+    /**
+     * The default Cache-Control header, used if the target options set none
+     *
+     * @Flow\InjectConfiguration(package="Flownative.Aws.S3", path="profiles.default.cacheControl")
+     * @var string|null
+     */
+    protected $defaultCacheControl;
+
+    /**
      * If TRUE (default), resources which are not anymore part of the storage will be removed
      * from the target as well. If set to FALSE, your target will only ever grow, never shrink.
      *
@@ -164,6 +179,9 @@ class S3Target implements TargetInterface
                 case 'baseUri':
                     $this->baseUri = (string)$value;
                     break;
+                case 'cacheControl':
+                    $this->cacheControl = (string)$value;
+                    break;
                 case 'unpublishResources':
                     $this->unpublishResources = (bool)$value;
                     break;
@@ -225,6 +243,16 @@ class S3Target implements TargetInterface
     public function getKeyPrefix(): string
     {
         return $this->keyPrefix;
+    }
+
+    /**
+     * Returns the value of the Cache-Control header for objects, an empty string if none is set
+     *
+     * @return string
+     */
+    public function getCacheControl(): string
+    {
+        return (string)($this->cacheControl ?? $this->defaultCacheControl);
     }
 
     /**
@@ -367,6 +395,9 @@ class S3Target implements TargetInterface
         $storage = $collection->getStorage();
         if ($storage instanceof S3Storage) {
             if ($storage->getBucketName() === $this->bucketName && $storage->getKeyPrefix() === $this->keyPrefix) {
+                if ($this->objectMetadataIsUpToDate($storage->getKeyPrefix() . $resource->getSha1(), $resource->getMediaType())) {
+                    return;
+                }
                 // to update the Content-Type the object must be copied to itself…
                 $this->copyObject(
                     function (PersistentResource $resource) use ($storage): string {
@@ -400,6 +431,33 @@ class S3Target implements TargetInterface
         }
     }
 
+    /**
+     * Tells if the given object already has the metadata publishing would give it
+     *
+     * Changing the metadata of an object means copying it onto itself, which creates a new version in a versioned
+     * bucket. When the storage has written the object with the right metadata already, the copy can be skipped. An
+     * object ACL can only be applied by copying, so the copy is never skipped if an ACL is configured.
+     *
+     * @param string $objectName Key of the object
+     * @param string $mediaType Media type of the resource
+     * @return bool
+     */
+    private function objectMetadataIsUpToDate(string $objectName, string $mediaType): bool
+    {
+        if ($this->getAcl()) {
+            return false;
+        }
+        try {
+            $result = $this->s3Client->headObject([
+                'Bucket' => $this->bucketName,
+                'Key' => $objectName
+            ]);
+        } catch (S3Exception $e) {
+            return false;
+        }
+        return $result->get('ContentType') === $mediaType && (string)$result->get('CacheControl') === $this->getCacheControl();
+    }
+
     private function copyObject(\Closure $sourceBuilder, \Closure $targetBuilder, ResourceMetaDataInterface $resource): void
     {
         $source = $sourceBuilder($resource);
@@ -412,6 +470,9 @@ class S3Target implements TargetInterface
             'MetadataDirective' => 'REPLACE',
             'Key' => $target
         ];
+        if ($this->getCacheControl() !== '') {
+            $options['CacheControl'] = $this->getCacheControl();
+        }
         if ($this->getAcl()) {
             $options['ACL'] = $this->getAcl();
         }
@@ -519,6 +580,9 @@ class S3Target implements TargetInterface
                 'ContentType' => $metaData->getMediaType()
             ]
         ];
+        if ($this->getCacheControl() !== '') {
+            $options['params']['CacheControl'] = $this->getCacheControl();
+        }
 
         try {
             $this->s3Client->upload($this->bucketName, $objectName, $sourceStream, $this->getAcl() ?: null, $options);
