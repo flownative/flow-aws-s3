@@ -49,7 +49,7 @@ class S3Storage implements WritableStorageInterface
      *
      * @var string
      */
-    protected $keyPrefix;
+    protected $keyPrefix = '';
 
     /**
      * Value of the Cache-Control header of new objects, not set if empty
