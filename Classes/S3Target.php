@@ -62,7 +62,7 @@ class S3Target implements TargetInterface
      *
      * @var string
      */
-    protected $keyPrefix;
+    protected $keyPrefix = '';
 
     /**
      * @var string
