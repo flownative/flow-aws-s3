@@ -318,11 +318,18 @@ class S3Storage implements WritableStorageInterface
      */
     public function deleteResource(PersistentResource $resource): bool
     {
-        $this->s3Client->deleteObject([
+        $result = $this->s3Client->deleteObject([
             'Bucket' => $this->bucketName,
             'Key' => $this->keyPrefix . $resource->getSha1()
         ]);
-        return true;
+
+        if ($result['@metadata']['statusCode'] >= 200 && $result['@metadata']['statusCode'] <= 300) {
+            $this->systemLogger->debug(sprintf('<success>Successfully deleted object with key "%s"', $this->keyPrefix . $resource->getSha1()));
+            return true;
+        } else {
+            $this->systemLogger->error(sprintf('Could not delete resource with key "%s" from bucket "%s". Details: %s', $this->bucketName, $this->keyPrefix . $resource->getSha1(), json_encode($result)), LogEnvironment::fromMethodName(__METHOD__));
+            return false;
+        }
     }
 
     /**
